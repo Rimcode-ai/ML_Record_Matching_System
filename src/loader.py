@@ -2,16 +2,19 @@ import json
 import re
 from datetime import date, timezone, timedelta
 from pathlib import Path
-from typing import Optional
 
 import dateutil.parser
 
+from src.models import CalendarRecord, CRMRecord
 
-def parse_date(raw: Optional[str]) -> Optional[date]:
+_EST = timezone(timedelta(hours=-5))
+_MALFORMED_DATE = re.compile(r"^(\d{2})-(\d{2})/(\d{4})$")
+
+
+def _parse_date(raw: str | None) -> date | None:
     if not raw:
         return None
-    # Handle malformed format "03-15/2025"
-    m = re.match(r"^(\d{2})-(\d{2})/(\d{4})$", raw.strip())
+    m = _MALFORMED_DATE.match(raw.strip())
     if m:
         mo, d, y = m.groups()
         try:
@@ -24,7 +27,7 @@ def parse_date(raw: Optional[str]) -> Optional[date]:
         return None
 
 
-def parse_time_hm(raw: Optional[str]) -> Optional[tuple]:
+def _parse_time(raw: str | None) -> tuple[int, int] | None:
     if not raw:
         return None
     try:
@@ -34,36 +37,54 @@ def parse_time_hm(raw: Optional[str]) -> Optional[tuple]:
         return None
 
 
-def load_crm(path: Path) -> list:
+def load_crm(path: Path) -> list[CRMRecord]:
     with open(path) as f:
-        records = json.load(f)
-    for r in records:
-        r["_date"] = parse_date(r.get("meeting_date"))
-        r["_time"] = parse_time_hm(r.get("meeting_time"))
-    return records
+        raw: list[dict] = json.load(f)
+    return [
+        CRMRecord(
+            crm_id=r["crm_id"],
+            subject=r.get("subject") or "",
+            client_name=r.get("client_name"),
+            client_company=r.get("client_company"),
+            relationship_owner=r.get("relationship_owner") or "",
+            meeting_date=_parse_date(r.get("meeting_date")),
+            meeting_time=_parse_time(r.get("meeting_time")),
+            meeting_type=r.get("meeting_type") or "",
+            location=r.get("location"),
+            status=r.get("status") or "",
+        )
+        for r in raw
+    ]
 
 
-_EST = timezone(timedelta(hours=-5))
-
-
-def load_calendar(path: Path) -> list:
+def load_calendar(path: Path) -> list[CalendarRecord]:
     with open(path) as f:
-        records = json.load(f)
-    for r in records:
-        raw = r.get("start_time", "")
-        if raw:
+        raw: list[dict] = json.load(f)
+    records: list[CalendarRecord] = []
+    for r in raw:
+        start = r.get("start_time") or ""
+        start_date: date | None = None
+        start_time: tuple[int, int] | None = None
+        if start:
             try:
-                dt = dateutil.parser.parse(raw)
-                # UTC-aware timestamps are stored in UTC; CRM times are EST local.
-                # Convert to EST so both sources share the same reference timezone.
+                dt = dateutil.parser.parse(start)
                 if dt.tzinfo is not None:
                     dt = dt.astimezone(_EST).replace(tzinfo=None)
-                r["_date"] = dt.date()
-                r["_time"] = (dt.hour, dt.minute)
+                start_date = dt.date()
+                start_time = (dt.hour, dt.minute)
             except Exception:
-                r["_date"] = None
-                r["_time"] = None
-        else:
-            r["_date"] = None
-            r["_time"] = None
+                pass
+        records.append(
+            CalendarRecord(
+                event_id=r["event_id"],
+                title=r.get("title") or "",
+                organizer=r.get("organizer") or "",
+                attendees=tuple(r.get("attendees") or []),
+                start_date=start_date,
+                start_time=start_time,
+                location=r.get("location"),
+                is_recurring=bool(r.get("is_recurring", False)),
+                status=r.get("status") or "",
+            )
+        )
     return records

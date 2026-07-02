@@ -175,12 +175,13 @@ ML_Record_Matching_System/
 │   ├── calendar_events.json
 │   └── evaluation_labels.json
 ├── src/
+│   ├── models.py       # typed data structures (dataclasses + Pydantic models)
 │   ├── loader.py       # ingestion and normalization
 │   ├── features.py     # per-pair similarity signals
 │   ├── matcher.py      # scoring, thresholding, duplicate detection
 │   └── evaluator.py    # precision/recall/F1 against labels
 ├── api/
-│   └── main.py         # FastAPI application
+│   └── main.py         # FastAPI application with lifespan context
 ├── tests/
 │   ├── test_matcher.py
 │   └── test_api.py
@@ -201,8 +202,4 @@ Approximately 3.5 hours:
 
 ## AI Use
 
-Used Claude Code as a pair-programming tool throughout. It was useful for: the initial FastAPI endpoint skeleton, wiring the Pydantic request/response models, and generating the `SequenceMatcher`-based fuzzy utility functions.
-
-It was not useful for: signal weight calibration (required manual iteration against labeled pairs and score inspection), identifying the UTC offset issue in `loader.py` (caught by reading the raw JSON directly), and the empty-attendee vacuous-truth bug in `client_attendee_similarity` (the initial generated version returned 0.8 for any null-client CRM record paired with a calendar event with no attendees, which produced a false positive on CAL-A11). Both of those required hands-on correction.
-
-The threshold was set manually after running the pipeline and examining the score gap between true matches and false-positive candidates - the assistant's initial suggestion of 0.52 was too permissive.
+Used Claude Code for the FastAPI boilerplate, Pydantic model wiring, and the initial `SequenceMatcher` utilities. Signal weight selection, threshold calibration, and data issue identification (UTC offset, malformed date format, empty-attendee edge case) were done by reading the raw data directly and iterating against labeled pairs. The assistant's initial threshold suggestion (0.52) was too permissive and was adjusted to 0.70 after inspecting the score distribution.

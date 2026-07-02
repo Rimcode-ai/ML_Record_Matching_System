@@ -1,20 +1,18 @@
 import math
 import re
 from difflib import SequenceMatcher
-from typing import Optional
+
+from src.models import CalendarRecord, CRMRecord
 
 _STOPWORDS = {"the", "a", "an", "and", "or", "of", "in", "for", "with", "to", "at"}
+_VIRTUAL_SIGNALS = {"zoom", "teams", "virtual", "webex", "meet", "google"}
 
 
-def _fuzzy(a: Optional[str], b: Optional[str]) -> float:
-    if not a or not b:
-        return 0.0
+def _fuzzy(a: str, b: str) -> float:
     return SequenceMatcher(None, a.lower(), b.lower()).ratio()
 
 
-def _token_overlap(a: Optional[str], b: Optional[str]) -> float:
-    if not a or not b:
-        return 0.0
+def _token_overlap(a: str, b: str) -> float:
     ta = set(re.findall(r"\w+", a.lower())) - _STOPWORDS
     tb = set(re.findall(r"\w+", b.lower())) - _STOPWORDS
     if not ta or not tb:
@@ -22,39 +20,36 @@ def _token_overlap(a: Optional[str], b: Optional[str]) -> float:
     return len(ta & tb) / len(ta | tb)
 
 
-def name_from_email(email: str) -> str:
+def _name_from_email(email: str) -> str:
     local = re.split(r"[@\[]", email)[0]
-    parts = re.split(r"[._]", local)
-    return " ".join(p.capitalize() for p in parts if p)
+    return " ".join(p.capitalize() for p in re.split(r"[._]", local) if p)
 
 
-def time_similarity(crm_hm, cal_hm) -> float:
-    if crm_hm is None or cal_hm is None:
-        return 0.5  # neutral - missing time should not penalize
-    diff_min = abs(crm_hm[0] * 60 + crm_hm[1] - (cal_hm[0] * 60 + cal_hm[1]))
-    return math.exp(-diff_min / 60.0)
+def time_proximity(crm: CRMRecord, cal: CalendarRecord) -> float:
+    if crm.meeting_time is None or cal.start_time is None:
+        return 0.5
+    diff = abs(
+        crm.meeting_time[0] * 60 + crm.meeting_time[1]
+        - (cal.start_time[0] * 60 + cal.start_time[1])
+    )
+    return math.exp(-diff / 60.0)
 
 
-def organizer_similarity(crm: dict, cal: dict) -> float:
-    owner = crm.get("relationship_owner") or ""
-    org_email = cal.get("organizer") or ""
-    if not owner or not org_email:
+def organizer_match(crm: CRMRecord, cal: CalendarRecord) -> float:
+    if not crm.relationship_owner or not cal.organizer:
         return 0.0
-    return _fuzzy(owner, name_from_email(org_email))
+    return _fuzzy(crm.relationship_owner, _name_from_email(cal.organizer))
 
 
-def client_attendee_similarity(crm: dict, cal: dict) -> float:
-    client_name = crm.get("client_name") or ""
-    client_company = crm.get("client_company") or ""
-    attendees = cal.get("attendees") or []
+def client_attendee_match(crm: CRMRecord, cal: CalendarRecord) -> float:
+    attendees = cal.attendees
 
-    if not client_name and not client_company:
-        # Internal CRM meeting: reward if calendar attendees are present and all internal.
-        # Empty attendee list is unknown, not confirmable as internal.
-        internal_only = bool(attendees) and all("@firma.com" in a for a in attendees if "@" in a)
-        return 0.8 if internal_only else 0.3
+    if not crm.client_name and not crm.client_company:
+        if not attendees:
+            return 0.3
+        return 0.8 if all("@firma.com" in a for a in attendees if "@" in a) else 0.3
 
-    if client_name in ("Multiple", "multiple"):
+    if crm.client_name in ("Multiple", "multiple"):
         external = [a for a in attendees if "@firma.com" not in a and "@" in a]
         return min(1.0, len(external) / 3.0)
 
@@ -62,34 +57,33 @@ def client_attendee_similarity(crm: dict, cal: dict) -> float:
     for att in attendees:
         if "@firma.com" in att:
             continue
-        att_name = name_from_email(att)
-        domain_root = att.split("@")[-1].split(".")[0] if "@" in att else ""
-        name_score = _fuzzy(client_name, att_name)
-        domain_score = _fuzzy(client_company, domain_root) * 0.65
-        best = max(best, name_score, domain_score)
+        att_name = _name_from_email(att)
+        domain = att.split("@")[-1].split(".")[0] if "@" in att else ""
+        best = max(
+            best,
+            _fuzzy(crm.client_name or "", att_name),
+            _fuzzy(crm.client_company or "", domain) * 0.65,
+        )
     return best
 
 
-def title_similarity(crm: dict, cal: dict) -> float:
-    subject = crm.get("subject") or ""
-    title = cal.get("title") or ""
-    return max(_token_overlap(subject, title), _fuzzy(subject, title) * 0.65)
+def title_overlap(crm: CRMRecord, cal: CalendarRecord) -> float:
+    return max(
+        _token_overlap(crm.subject, cal.title),
+        _fuzzy(crm.subject, cal.title) * 0.65,
+    )
 
 
-def location_similarity(crm: dict, cal: dict) -> float:
-    crm_loc = crm.get("location") or ""
-    cal_loc = cal.get("location") or ""
+def location_match(crm: CRMRecord, cal: CalendarRecord) -> float:
+    crm_loc = crm.location or ""
+    cal_loc = cal.location or ""
     if not crm_loc or not cal_loc:
-        return 0.5  # neutral
-
-    _virtual = {"zoom", "teams", "virtual", "webex", "meet", "google"}
-    crm_v = any(v in crm_loc.lower() for v in _virtual)
-    cal_v = any(v in cal_loc.lower() for v in _virtual)
-    crm_type = (crm.get("meeting_type") or "").lower()
-    if crm_type == "virtual":
-        crm_v = True
-
-    if crm_v != cal_v:
-        return 0.2  # modality conflict - soft penalty, not a hard block
-
+        return 0.5
+    crm_virtual = (
+        any(v in crm_loc.lower() for v in _VIRTUAL_SIGNALS)
+        or crm.meeting_type.lower() == "virtual"
+    )
+    cal_virtual = any(v in cal_loc.lower() for v in _VIRTUAL_SIGNALS)
+    if crm_virtual != cal_virtual:
+        return 0.2
     return _token_overlap(crm_loc, cal_loc)
